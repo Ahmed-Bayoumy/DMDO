@@ -560,6 +560,17 @@ class SubProblem(partitionedProblemData):
       # Coordinator option write_inner_logs False: no per-iteration inner log (rows are skipped while Il_file is None).
       self.Il_file = None
       return
+    old = getattr(self, "Il_file", None)
+    if getattr(getattr(self, "coord", None), "prune_inner_logs", False) and old and os.path.normcase(old) != os.path.normcase(pfo):
+      # Coordinator option prune_inner_logs: keep only the latest inner log of this subproblem (pending rows of the
+      # old log are flushed first so a late flush cannot recreate it).
+      flush = getattr(self, "_flush_il_rows", None)
+      if flush is not None:
+        flush()
+      try:
+        os.remove(old)
+      except OSError:
+        pass
     self.Il_file = pfo
     self.initialize_IL_res_file(pfo)
     

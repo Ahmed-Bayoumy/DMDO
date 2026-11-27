@@ -234,10 +234,13 @@ class CoordinationHistoryRecorder(RunObserver):
     new = not os.path.exists(file) or iteration == 0
     with open(file, mode='w' if new else 'a', newline="") as fh:
       writer = csv.writer(fh)
+      # p_spike is only present with pc_spike_rule "detector"; the other rules keep the original columns.
+      has_p = "p_spike" in state
       if new:
-        writer.writerow(["iter", "mode", "beta", "gamma", "rise", "trend", "sat", "max_w"])
+        writer.writerow(["iter", "mode", "beta", "gamma", "rise", "trend", "sat", "max_w"] + (["p_spike"] if has_p else []))
       writer.writerow([iteration, state["mode"], f'{state["beta"]:.6f}', f'{state["gamma"]:.6f}', f'{state["rise"]:.4f}',
-                       f'{state["trend"]:.5f}', f'{state["sat"]:.3f}', f'{float(np.max(coord.w)):.6e}'])
+                       f'{state["trend"]:.5f}', f'{state["sat"]:.3f}', f'{float(np.max(coord.w)):.6e}']
+                      + ([f'{state["p_spike"]:.4f}'] if has_p else []))
 
   def on_resume(self, run, iteration: int) -> None:
     self.truncate_from(run, iteration)

@@ -213,7 +213,7 @@ class ADMM(ADMM_data):
     self.pc_gamma_min = 0.5
     self.pc_gamma_max = 0.95
     self.pc_window = 10
-    self.pc_spike_rule = "doubling"  # G (frozen); "rise" = run E
+    self.pc_spike_rule = "doubling"  # G (frozen); "rise" = run E; "detector" = detector-triggered SAPC
     self.pc_spike_rise = float(np.log10(2.0))
     # G_sw: when on (and penalty_control is on), the system-wide function weights w_sw follow the controller's
     # beta/gamma like the pair weights. Off (default) keeps the fixed beta/gamma for w_sw, as in the frozen G arm.
@@ -221,6 +221,9 @@ class ADMM(ADMM_data):
     # Per-iteration inner-loop logs <post>/SP_k/SP_k_<iter>.out (~0.9 MB per outer iteration on SBJ). False skips
     # them to save disk; the detector features and the "causal" spike response read them, so keep True for those.
     self.write_inner_logs = True
+    # True: each subproblem deletes its previous inner log when it starts the next one, so only the latest log per
+    # subproblem stays on disk. The detector reads only the current iteration's logs, so results are unchanged.
+    self.prune_inner_logs = False
     self.w_stall_exponent = 2.0
     self.single_multiplier_update = False
     # "accelerate" (paper): every accepted spike speeds up penalty growth. "bidirectional": a spike that follows a
@@ -1291,12 +1294,26 @@ class ADMM(ADMM_data):
     # applies near convergence (q_max below 10 x ai_q_ref).
     near = qlog < np.log10(10.0 * float(getattr(self, "ai_q_ref", 1e-3)))
     obj_worse = near and len(obj) >= win and (obj[-1] - min(obj)) > 1e-3 * max(1.0, abs(min(obj)))
-    if str(getattr(self, "pc_spike_rule", "doubling")) == "doubling":
+    rule = str(getattr(self, "pc_spike_rule", "doubling"))
+    p_spike = None
+    if rule == "doubling":
       # Spike as in Definition 1, measured from the AI reference eps_q = ai_q_ref: q_max at least doubled (rise >=
       # pc_spike_rise decades, default log10 2) from q_{k-1} >= 2 eps_q.
       q_ref = float(getattr(self, "ai_q_ref", 1e-3))
       q_prev_log = hist[-2] if len(hist) >= 2 else -np.inf
       spike = rise >= float(getattr(self, "pc_spike_rise", np.log10(2.0))) and q_prev_log >= np.log10(2.0 * q_ref)
+    elif rule == "detector":
+      # Detector-triggered SAPC: SAPC's doubling test, unchanged, AND the detector's agreement. Spike = q_max at
+      # least doubled (rise >= pc_spike_rise, default log10 2) from q_{k-1} >= 2 ai_q_ref AND p_spike >= confirm_prob.
+      # The detector can only veto a doubling, never add a spike. spike_prob is this iteration's detector output: the
+      # detector is fed at the end of the sweep (AIRegularizerHooks.on_sweep_end), before the multiplier update that
+      # calls this controller. Needs is_AI_regularizer true; with spike_influence_on_multipliers false the
+      # detector's own adaptation stays off.
+      q_ref = float(getattr(self, "ai_q_ref", 1e-3))
+      q_prev_log = hist[-2] if len(hist) >= 2 else -np.inf
+      p_spike = float(getattr(self, "spike_prob", 0.0) or 0.0)
+      doubling = rise >= float(getattr(self, "pc_spike_rise", np.log10(2.0))) and q_prev_log >= np.log10(2.0 * q_ref)
+      spike = doubling and p_spike >= float(getattr(self, "confirm_prob", 0.5))
     else:
       # "rise" (default): log10 q_max rose by more than confirm_rise at any level.
       spike = rise > float(getattr(self, "confirm_rise", 0.15))
@@ -1319,6 +1336,9 @@ class ADMM(ADMM_data):
     self._pc_mode = mode
     self._pc_state = {"iter": int(iter), "mode": mode, "beta": self._pc_beta, "gamma": self._pc_gamma,
                       "rise": rise, "trend": trend if np.isfinite(trend) else np.nan, "sat": sat}
+    if p_spike is not None:
+      # Detector rule only, so the log of the doubling/rise rules (SAPC, G) keeps its format.
+      self._pc_state["p_spike"] = p_spike
     return self._pc_beta, self._pc_gamma
 
   def update_multipliers(self, iter):

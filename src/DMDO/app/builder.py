@@ -105,6 +105,7 @@ _AI_OPTION_KEYS = (
   "pc_spike_rule",
   "pc_system_functions",
   "write_inner_logs",
+  "prune_inner_logs",
 )
 @dataclass
 class optimizationData:
