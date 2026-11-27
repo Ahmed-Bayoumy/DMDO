@@ -109,4 +109,7 @@ class ScipySolver(BaseSolver):
     # Legacy behaviour (kept for numerical reproducibility): the best point is evaluated here once more, on top of
     # the commit evaluation SubProblem.solve performs after every solver.
     objective(copy.deepcopy(x_best))
-    return SolverOutcome(x=copy.deepcopy(x_best), fmin=res.fun * f_scale, hmin=hmin, raw=copy.deepcopy(x_best))
+    # hit_limit: the solve stopped on its iteration limit (SLSQP status 9), i.e. the inner budget was exhausted.
+    hit_limit = int(getattr(res, "status", 0)) == 9 or ("maxiter" in opts and int(getattr(res, "nit", 0) or 0) >= int(opts["maxiter"]))
+    return SolverOutcome(x=copy.deepcopy(x_best), fmin=res.fun * f_scale, hmin=hmin, raw=copy.deepcopy(x_best),
+                         warm_start={"hit_limit": bool(hit_limit)})

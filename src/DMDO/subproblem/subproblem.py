@@ -556,6 +556,10 @@ class SubProblem(partitionedProblemData):
     # exist_ok: subproblems solved concurrently (Jacobi sweep in worker processes) share the post directory.
     os.makedirs(pdsb, exist_ok=True)
     self.postDir = pdsb
+    if not getattr(getattr(self, "coord", None), "write_inner_logs", True):
+      # Coordinator option write_inner_logs False: no per-iteration inner log (rows are skipped while Il_file is None).
+      self.Il_file = None
+      return
     self.Il_file = pfo
     self.initialize_IL_res_file(pfo)
     
@@ -886,6 +890,17 @@ class SubProblem(partitionedProblemData):
     # Intensity-modulated value computed by the coordinator at the previous outer iteration.
     spike_budget_scale = float(getattr(self.coord, "_effective_budget_scale", configured_budget_scale))
 
+    # Convergence-based budget (optional, off unless budget_switch_q > 0): once q_max has fallen below
+    # budget_switch_q, every subproblem gets budget_switch_scale x its inner budget for the rest of the run, so the
+    # inner accuracy tightens as the coordination converges (inexact augmented Lagrangian). Independent of the AI layer.
+    switch_q = float(getattr(self.coord, "budget_switch_q", 0.0) or 0.0)
+    if switch_q > 0.0:
+      if not getattr(self.coord, "_budget_switched", False) and np.size(self.coord.q):
+        if float(self.coord.max_inconsistency()) < switch_q:
+          self.coord._budget_switched = True
+      if getattr(self.coord, "_budget_switched", False):
+        budget_scale = float(getattr(self.coord, "budget_switch_scale", 10.0))
+
     # Budget expansion only follows a detected spike attributed to this subproblem.
     if not self.coord.is_AI_regularizer:
       return budget_scale
@@ -912,7 +927,7 @@ class SubProblem(partitionedProblemData):
           gain = min(spike_budget_scale, 1.0 + (nsp - 1) * (1.0 - floor))
           budget_scale = gain if last_location == self.index else max(floor, (nsp - gain) / (nsp - 1))
       elif last_location == self.index:
-        budget_scale = spike_budget_scale
+        budget_scale = max(budget_scale, spike_budget_scale)
     if budget_scale > 1.0 and getattr(self.coord, "budget_feasible_only", False):
       # Expand only a subproblem whose previous solve ended feasible; extra evaluations on an infeasible one
       # tend to trade its own constraints for objective and penalty terms.
@@ -1014,6 +1029,12 @@ class SubProblem(partitionedProblemData):
     self.hmin = outcome.hmin
     if "psize" in outcome.warm_start:
       self.psize = outcome.warm_start["psize"]
+    if "hit_limit" in outcome.warm_start:
+      # Read by the coordinator's penalty controller (budget saturation of this subproblem at this iteration).
+      sat = getattr(self.coord, "_sp_hit_limit", None)
+      if not isinstance(sat, dict):
+        sat = self.coord._sp_hit_limit = {}
+      sat[self.index] = bool(outcome.warm_start["hit_limit"])
 
     # Commit evaluation at the solution: updates the inconsistencies and the master vector from this solve.
     x_best = outcome.x if len(outcome.x) > 0 else bl

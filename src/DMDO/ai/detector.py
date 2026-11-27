@@ -559,6 +559,7 @@ class BayesianOnlineSpikeDetector:
         use_sp_features: bool = True,
         use_maturity: bool = True,
         use_geometric_alarm: bool = True,
+        one_sided: bool = True,
     ):
         _set_deterministic_seed(seed)
         self._base_seed: int = int(seed)
@@ -585,6 +586,10 @@ class BayesianOnlineSpikeDetector:
         self.use_sp_features = bool(use_sp_features)
         self.use_maturity = bool(use_maturity)
         self.use_geometric_alarm = bool(use_geometric_alarm)
+        # A spike is a RISE of the inconsistency. One-sided: only upward changes score, and p_spike / the geometric
+        # alarm are zero at an iteration where q_max did not rise (a sharp drop is progress, not a spike).
+        # False reproduces the earlier two-sided detector.
+        self.one_sided = bool(one_sided)
 
         self.state = {
             "score": [],
@@ -829,7 +834,8 @@ class BayesianOnlineSpikeDetector:
         ddx = np.diff(dx, prepend=dx[0])
         baseline = float(np.median(li[:-1])) if li.size > 1 else float(li[-1])
         overshoot = max(li[-1] - baseline, 0.0)
-        raw_score = 0.55 * abs(ddx[-1]) + 0.3 * max(dx[-1], 0.0) + 0.15 * overshoot
+        curvature = max(ddx[-1], 0.0) if self.one_sided else abs(ddx[-1])
+        raw_score = 0.55 * curvature + 0.3 * max(dx[-1], 0.0) + 0.15 * overshoot
 
         # Standardize against statistics from BEFORE this sample so a spike cannot mask itself.
         prior_std = max(math.sqrt(max(self._score_m2 - self._score_m1 ** 2, 0.0)), self.score_std_floor)
@@ -1046,6 +1052,11 @@ class BayesianOnlineSpikeDetector:
         if in_noise_floor:
             prob = 0.0
             forecast_prob = 0.0
+        # One-sided: no spike at an iteration where the inconsistency did not rise. The forecast (a predicted rise at
+        # the next iteration) is directional by construction and is kept.
+        rose = len(self.inc_hist) >= 2 and float(self.inc_hist[-1]) > float(self.inc_hist[-2])
+        if self.one_sided and not rose:
+            prob = 0.0
 
         # unc: 50% signal-based + 50% epistemic fraction (high early, decays as the posteriors tighten)
         signal_unc = 1.0 / (1.0 + abs(local_metrics["z"]) + abs(predictive_metrics["residual_z"]))
@@ -1073,9 +1084,14 @@ class BayesianOnlineSpikeDetector:
         log_inc = np.asarray([self._safe_log_inc(value) for value in self.inc_hist], dtype=float)
         dx_all = np.diff(log_inc, prepend=log_inc[0])
         ddx_all = np.diff(dx_all, prepend=dx_all[0])
-        geom_score = float(0.6 * abs(ddx_all[-1]) + 0.4 * abs(dx_all[-1]))
+        if self.one_sided:
+            # Upward parts only, so the score history (and its z-threshold) is not inflated by drops either.
+            geom_all = 0.6 * np.maximum(ddx_all, 0.0) + 0.4 * np.maximum(dx_all, 0.0)
+        else:
+            geom_all = 0.6 * np.abs(ddx_all) + 0.4 * np.abs(dx_all)
+        geom_score = float(geom_all[-1])
 
-        past_geom_scores = np.asarray(0.6 * np.abs(ddx_all[:-1]) + 0.4 * np.abs(dx_all[:-1]), dtype=float)
+        past_geom_scores = np.asarray(geom_all[:-1], dtype=float)
         recent_scores = past_geom_scores[-24:] if past_geom_scores.size > 0 else np.asarray([], dtype=float)
         if recent_scores.size >= 5:
             score_mean = float(np.mean(recent_scores))
@@ -1110,7 +1126,7 @@ class BayesianOnlineSpikeDetector:
             and forecast_prob >= 0.25
         )
         spike_detected = bool(((z_geom > adaptive_z_thr) and score_gate) or relative_spike)
-        if in_noise_floor:
+        if in_noise_floor or (self.one_sided and not rose):
             spike_detected = False
 
         self._event_buffer.append(int(spike_detected))

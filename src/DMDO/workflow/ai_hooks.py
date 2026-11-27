@@ -43,15 +43,23 @@ def find_detector(run):
   return detector
 
 
+def ai_q_ref(coord) -> float:
+  """Reference inconsistency of the AI layer (detector and trigger floor, rollback barrier); 1e-3 unless set."""
+  return float(getattr(coord, "ai_q_ref", 1e-3))
+
+
 class AIRegularizerHooks(RunObserver):
   """Resets the per-iteration detector outputs and feeds the detector once per outer iteration (paper Algorithm 1)."""
 
   def on_run_start(self, run) -> None:
     detector = find_detector(run)
+    # The AI layer's reference inconsistency (coordinator option ai_q_ref, default 1e-3), not the termination
+    # tolerance inc_stop: the detector noise floor and the trigger floor must not move with the stopping criterion.
+    q_ref = ai_q_ref(run.Coordinator)
     if detector is not None and detector.tol_floor <= 0.0:
-      detector.tol_floor = float(run.inc_stop)
-    # Tolerance reference for the threshold trigger (SpikeAdaptationPolicy.threshold_spike).
-    run.Coordinator._tol_ref = float(run.inc_stop)
+      detector.tol_floor = q_ref
+    # Reference for the confirmed and threshold triggers (SpikeAdaptationPolicy).
+    run.Coordinator._tol_ref = q_ref
 
   def on_iteration_start(self, run, iteration: int) -> None:
     self.reset_outputs(run.Coordinator)
@@ -162,16 +170,75 @@ class AIRegularizerHooks(RunObserver):
 
 
 class RollbackGuard(RunObserver):
-  """On a detected spike with a clearly worse objective, restart from an earlier, better design (``rollback`` option).
+  """On a detected spike, restart from an earlier, better design (``rollback`` option).
 
-  Candidates are earlier feasible iterations whose q_max is within rollback_q_factor of the current one (or below
-  100x the tolerance), so the restart point is nearly as consistent as the run has become. The penalty weights are
+  The restart design is chosen by a progressive barrier (rollback_rule "barrier", see barrier_choice): designs more
+  violated than the best violation found so far (h_max) are excluded; among the rest the lower objective wins, and
+  at the same objective the lower violation, two feasible designs being compared on the objective only. The rollback
+  happens when the current design is outside the barrier or beaten by that choice. With rollback_rule "objective"
+  (the former rule) the candidates are earlier feasible iterations whose q_max is within rollback_q_factor of the
+  current one (or below 100x the tolerance), and the lowest objective is taken. The penalty weights are
   scaled by rollback_w_scale (floor w_init) and the multipliers v are restored with the design. At most rollback_max
   rollbacks per run, at least rollback_gap iterations apart. The design history is kept on the run (``_rb_history``).
   """
 
   def on_multipliers_updated(self, run, iteration: int) -> None:
     self.step(run, iteration)
+
+  # Progressive-barrier choice of the restart design (rollback_rule "barrier", the default). The constraint violation
+  # of a design is h = max(q_max, local h_max), the consistency and local constraints of the ATC problem, and h = 0
+  # when q_max <= the AI reference inconsistency (ai_q_ref, not the termination tolerance) and the local violation
+  # <= 1e-6 (feasible). The barrier h_max is the best (smallest)
+  # violation of the earlier infeasible designs, so it only tightens as the run finds less violated designs; a design
+  # above it is dominated by any design inside it.
+  @staticmethod
+  def violation(entry: dict, q_ref: float) -> float:
+    if entry["q"] <= q_ref and entry["hmax"] <= 1e-6:
+      return 0.0
+    return float(max(entry["q"], entry["hmax"]))
+
+  @classmethod
+  def _better(cls, a: dict, b: dict, q_ref: float, f_tol: float) -> bool:
+    """a beats b inside the barrier: lower objective; at the same objective (within f_tol relative), lower violation.
+    Two feasible designs are compared on the objective only."""
+    ha, hb = cls.violation(a, q_ref), cls.violation(b, q_ref)
+    tol = f_tol * max(1.0, abs(b["obj"]))
+    if a["obj"] < b["obj"] - tol:
+      return True
+    if abs(a["obj"] - b["obj"]) <= tol:
+      return not (ha == 0.0 and hb == 0.0) and ha < hb
+    return False
+
+  @classmethod
+  def barrier(cls, history: list, q_ref: float) -> float:
+    """h_max: the smallest violation among the infeasible designs so far, the current one included, so a new best
+    violation tightens the barrier at once (0 if all were feasible)."""
+    hs = [cls.violation(e, q_ref) for e in history if np.isfinite(e["obj"])]
+    infeasible = [h for h in hs if h > 0.0]
+    return min(infeasible) if infeasible else 0.0
+
+  @classmethod
+  def barrier_choice(cls, history: list, q_ref: float, f_tol: float):
+    """Best earlier design (history[:-1]) inside the barrier: the feasible ones and the least violated infeasible
+    ones (h <= h_max)."""
+    if len(history) < 2:
+      return None
+    h_max = cls.barrier(history, q_ref)
+    inside = [e for e in history[:-1] if np.isfinite(e["obj"]) and cls.violation(e, q_ref) <= h_max]
+    best = None
+    for e in inside:  # later designs win exact ties
+      if best is None or cls._better(e, best, q_ref, f_tol) or not cls._better(best, e, q_ref, f_tol):
+        best = e
+    return best
+
+  @classmethod
+  def barrier_improves(cls, best: dict, history: list, q_ref: float, f_tol: float) -> bool:
+    """Roll back when the current design history[-1] is outside the barrier, or inside it but beaten by the chosen
+    design."""
+    now = history[-1]
+    if cls.violation(now, q_ref) > cls.barrier(history, q_ref):
+      return True
+    return cls._better(best, now, q_ref, f_tol)
 
   def step(self, run, iter: int) -> None:  # noqa: C901
     coord = run.Coordinator
@@ -199,13 +266,22 @@ class RollbackGuard(RunObserver):
     lost_feasibility = bool(getattr(coord, "rollback_on_infeasible", False)) and hmax > 1e-6
     if not (detected or lost_feasibility) or n_done >= int(coord.rollback_max) or iter - last < int(coord.rollback_gap):
       return
-    q_cap = max(float(coord.rollback_q_factor) * q_now, 100.0 * float(run.inc_stop))
-    candidates = [h for h in history[:-1] if np.isfinite(h["obj"]) and h["hmax"] <= 1e-6 and h["q"] <= q_cap]
-    if not candidates:
-      return
-    best = min(candidates, key=lambda h: h["obj"])
-    if not lost_feasibility and not obj_now > best["obj"] + float(coord.rollback_obj_tol) * max(1.0, abs(best["obj"])):
-      return
+    q_ref = ai_q_ref(coord)
+    if str(getattr(coord, "rollback_rule", "barrier")) == "barrier":
+      f_tol = float(getattr(coord, "rollback_f_tol", 1e-3))
+      best = self.barrier_choice(history, q_ref, f_tol)
+      if best is None or not (lost_feasibility or self.barrier_improves(best, history, q_ref, f_tol)):
+        return
+    else:
+      # Former rule ("objective"): the lowest objective among earlier locally feasible designs within
+      # rollback_q_factor of the current q_max (floor 100 x ai_q_ref).
+      q_cap = max(float(coord.rollback_q_factor) * q_now, 100.0 * q_ref)
+      candidates = [h for h in history[:-1] if np.isfinite(h["obj"]) and h["hmax"] <= 1e-6 and h["q"] <= q_cap]
+      if not candidates:
+        return
+      best = min(candidates, key=lambda h: h["obj"])
+      if not lost_feasibility and not obj_now > best["obj"] + float(coord.rollback_obj_tol) * max(1.0, abs(best["obj"])):
+        return
     for sp, values in zip(run.subProblems, best["sp_vars"]):
       for var, value in zip(sp.vars, values):
         var.value = copy.deepcopy(value)
@@ -219,5 +295,9 @@ class RollbackGuard(RunObserver):
     why = "feasibility lost" if lost_feasibility and not detected else "detected spike"
     msg = (f"Rollback at iteration {iter} ({why}): objective {obj_now:.6g}, hmax {hmax:.3g} -> design of iteration "
            f"{best['iter']} ({best['obj']:.6g})")
+    if str(getattr(coord, "rollback_rule", "barrier")) == "barrier":
+      inc = q_ref
+      msg +=(f" [barrier: h {self.violation(history[-1], inc):.3g} -> {self.violation(best, inc):.3g}, "
+              f"h_max {self.barrier(history, inc):.3g}]")
     run.log.log_msg(msg=msg, msg_type=MSG_TYPE.INFO.value)
     print(msg)

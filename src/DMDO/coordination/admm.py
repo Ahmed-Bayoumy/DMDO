@@ -106,6 +106,8 @@ class coordinationData:
   rollback_max: int = 2
   rollback_gap: int = 5
   rollback_trigger: str = "event"
+  rollback_rule: str = "barrier"
+  rollback_f_tol: float = 1e-3
   w_init: float = 1.0
   w_init_f_hat: Optional[float] = None
   w_init_alpha: float = 0.1
@@ -203,6 +205,22 @@ class ADMM(ADMM_data):
     self.adapt_budget = True
     self.adapt_cooldown = 0
     self.penalty_w_cap = np.inf
+    # Penalty controller (_penalty_control): adapts beta and gamma every outer iteration between consistency focus
+    # (stiffer) and solvability/objective focus (lighter). Off by default.
+    self.penalty_control = False
+    self.pc_beta_min = 0.95
+    self.pc_beta_max = 1.10
+    self.pc_gamma_min = 0.5
+    self.pc_gamma_max = 0.95
+    self.pc_window = 10
+    self.pc_spike_rule = "doubling"  # G (frozen); "rise" = run E
+    self.pc_spike_rise = float(np.log10(2.0))
+    # G_sw: when on (and penalty_control is on), the system-wide function weights w_sw follow the controller's
+    # beta/gamma like the pair weights. Off (default) keeps the fixed beta/gamma for w_sw, as in the frozen G arm.
+    self.pc_system_functions = False
+    # Per-iteration inner-loop logs <post>/SP_k/SP_k_<iter>.out (~0.9 MB per outer iteration on SBJ). False skips
+    # them to save disk; the detector features and the "causal" spike response read them, so keep True for those.
+    self.write_inner_logs = True
     self.w_stall_exponent = 2.0
     self.single_multiplier_update = False
     # "accelerate" (paper): every accepted spike speeds up penalty growth. "bidirectional": a spike that follows a
@@ -231,6 +249,11 @@ class ADMM(ADMM_data):
     # "event": an adaptation event (decisor + non-improvement gate) this iteration. "forecast": the decisor
     # accepted the forecast; the rollback's own objective test then plays the role of the non-improvement gate.
     self.rollback_trigger = "event"
+    # Choice of the restart design. "barrier": progressive barrier on (objective, violation h = max(q_max, local
+    # h_max)), with h_max the best violation found so far (RollbackGuard.barrier_choice). "objective": the former
+    # rule, the lowest objective within rollback_q_factor of the current q_max (floor 100 x ai_q_ref).
+    self.rollback_rule = "barrier"
+    self.rollback_f_tol = 1e-3  # relative objective difference treated as "the same objective"
     self.w_init = 1.0
     self.w_init_f_hat = None  # objective estimate for the initial weight rule (apply_initial_weight_rule)
     self.w_init_alpha = 0.1
@@ -244,6 +267,13 @@ class ADMM(ADMM_data):
     self.harm_prob = 0.0
     self.placebo_rate = 0.0  # adapt_trigger "random": per-iteration probability of a (placebo) adaptation
     self.placebo_seed = 0
+    # Reference inconsistency of the AI layer (detector noise floor, trigger floor, rollback barrier). It is fixed and
+    # independent of the termination tolerance inc_stop, which only decides when the coordination stops.
+    self.ai_q_ref = 1e-3
+    # Convergence-based inner budget (Subproblem._budget_scale): off while budget_switch_q is 0.
+    self.budget_switch_q = 0.0
+    self.budget_switch_scale = 10.0
+    self._budget_switched = False
     self._tol_ref = 0.0
     self.rollback_on_infeasible = False  # roll back an infeasible design even without a detector alarm
     self._forecast_accepted = False
@@ -1046,16 +1076,22 @@ class ADMM(ADMM_data):
     out = float(sum(phi[k] for k, f in enumerate(self.system_functions) if int(sp_index) in f.subproblems))
     return np.inf if np.isnan(out) else out
 
-  def update_system_multipliers(self) -> None:
-    """Method of multipliers for the system-wide functions (Eqs. 7-8, per-function weight update)."""
+  def update_system_multipliers(self, beta=None, gamma=None) -> None:
+    """Method of multipliers for the system-wide functions (Eqs. 7-8, per-function weight update).
+
+    ``beta``/``gamma`` default to the configured ``self.beta``/``self.gamma``; the penalty controller passes its
+    effective values when ``pc_system_functions`` is on (G_sw).
+    """
     if not self._sw_ready():
       return
+    beta = self.beta if beta is None else beta
+    gamma = self.gamma if gamma is None else gamma
     self.q_sw = self.calc_system_functions()
     if getattr(self, "master_vars_old", None):
       self.q_sw_old = self.calc_system_functions(self.master_vars_old)
     self.v_sw = self.v_sw + 2.0 * self.w_sw * self.w_sw * self.q_sw
-    stall = np.greater(np.abs(self.q_sw), self.gamma * np.abs(self.q_sw_old))
-    self.w_sw = np.where(stall, self.w_sw * self.beta, self.w_sw)
+    stall = np.greater(np.abs(self.q_sw), gamma * np.abs(self.q_sw_old))
+    self.w_sw = np.where(stall, self.w_sw * beta, self.w_sw)
     w_cap = float(getattr(self, "penalty_w_cap", np.inf))
     if np.isfinite(w_cap):
       self.w_sw = np.minimum(self.w_sw, w_cap)
@@ -1220,13 +1256,85 @@ class ADMM(ADMM_data):
     if inc_offset_stall:
       self.wk_offset = self.wk_offset * self.beta
 
+  def _penalty_control(self, iter):
+    """Adapt the effective (beta, gamma) once per outer iteration; returns them.
+
+    Modes, from the state of this iteration:
+      light  - a spike (pc_spike_rule "rise": log10 q_max rose by > confirm_rise; "doubling": q_max at least doubled
+               from >= 2 ai_q_ref) or the objective is degrading while q_max falls: the
+               subproblems are too stiff for the budget (or consistency is bought at the objective's expense). beta moves toward
+               pc_beta_min (< 1 lets stalled couplings relax their weight) and gamma up (fewer weight increases).
+      stiff  - no spike, the budget has room (at most half the subproblems hit their limit) and q_max is not
+               falling over the last pc_window iterations: spend the spare budget on consistency. beta moves toward
+               pc_beta_max and gamma down (more weight increases).
+      base   - q_max is falling healthily: relax back toward the configured beta and gamma.
+    """
+    base_b, base_g = float(self.beta), float(self.gamma)
+    if not hasattr(self, "_pc_beta"):
+      self._pc_beta, self._pc_gamma, self._pc_mode, self._pc_iter, self._pc_qlog = base_b, base_g, "base", None, []
+    if self._pc_iter == int(iter):
+      return self._pc_beta, self._pc_gamma
+    self._pc_iter = int(iter)
+    if self.q is None or not np.size(self.q):
+      return self._pc_beta, self._pc_gamma
+    qlog = float(np.log10(max(float(self.max_inconsistency()), 1e-300)))
+    hist = self._pc_qlog
+    rise = qlog - hist[-1] if hist else 0.0
+    hist.append(qlog)
+    win = max(2, int(self.pc_window))
+    del hist[:-win]
+    trend = (hist[-1] - hist[0]) / (len(hist) - 1) if len(hist) >= win else -np.inf  # decades per iteration
+    sat_map = getattr(self, "_sp_hit_limit", {}) or {}
+    sat = float(np.mean(list(sat_map.values()))) if sat_map else 0.0
+    obj = [f for f in list(getattr(self, "objective_history", []))[-win:] if np.isfinite(f)]
+    # Early on the objective rises naturally while q_max falls from the inconsistent start, so the objective rule only
+    # applies near convergence (q_max below 10 x ai_q_ref).
+    near = qlog < np.log10(10.0 * float(getattr(self, "ai_q_ref", 1e-3)))
+    obj_worse = near and len(obj) >= win and (obj[-1] - min(obj)) > 1e-3 * max(1.0, abs(min(obj)))
+    if str(getattr(self, "pc_spike_rule", "doubling")) == "doubling":
+      # Spike as in Definition 1, measured from the AI reference eps_q = ai_q_ref: q_max at least doubled (rise >=
+      # pc_spike_rise decades, default log10 2) from q_{k-1} >= 2 eps_q.
+      q_ref = float(getattr(self, "ai_q_ref", 1e-3))
+      q_prev_log = hist[-2] if len(hist) >= 2 else -np.inf
+      spike = rise >= float(getattr(self, "pc_spike_rise", np.log10(2.0))) and q_prev_log >= np.log10(2.0 * q_ref)
+    else:
+      # "rise" (default): log10 q_max rose by more than confirm_rise at any level.
+      spike = rise > float(getattr(self, "confirm_rise", 0.15))
+    # With a low budget most solves stop on their limit, so saturation does not mark a stiff iteration by itself; it
+    # only blocks stiffening when more than half of the subproblems ran out of budget.
+    if spike or (obj_worse and trend < 0.0):
+      mode = "light"
+      b = min(self._pc_beta, base_b)
+      self._pc_beta = max(float(self.pc_beta_min), b - 0.5 * (b - float(self.pc_beta_min)))
+      self._pc_gamma = min(float(self.pc_gamma_max), self._pc_gamma + 0.05)
+    elif trend > -0.02 and sat <= 0.5:
+      mode = "stiff"
+      b = max(self._pc_beta, base_b)
+      self._pc_beta = min(float(self.pc_beta_max), b + 0.5 * (float(self.pc_beta_max) - b))
+      self._pc_gamma = max(float(self.pc_gamma_min), self._pc_gamma - 0.05)
+    else:
+      mode = "base"
+      self._pc_beta += 0.3 * (base_b - self._pc_beta)
+      self._pc_gamma += 0.3 * (base_g - self._pc_gamma)
+    self._pc_mode = mode
+    self._pc_state = {"iter": int(iter), "mode": mode, "beta": self._pc_beta, "gamma": self._pc_gamma,
+                      "rise": rise, "trend": trend if np.isfinite(trend) else np.nan, "sat": sat}
+    return self._pc_beta, self._pc_gamma
+
   def update_multipliers(self, iter):
     spike_detected = False
     # Adaptation scales from the coordinator's policy (all 1 for plain ADMM).
     beta_scale, gamma_scale, spike_detected = policy_for(self).multiplier_scales(self, iter)
+    if getattr(self, "penalty_control", False):
+      beta_eff, gamma_eff = self._penalty_control(iter)
+    else:
+      beta_eff, gamma_eff = self.beta, self.gamma
     self.v = np.add(self.v, np.multiply(
             np.multiply(np.multiply(2, self.w), self.w), self.q))
-    self.update_system_multipliers()
+    if getattr(self, "penalty_control", False) and getattr(self, "pc_system_functions", False):
+      self.update_system_multipliers(beta_eff, gamma_eff)
+    else:
+      self.update_system_multipliers()
     self.calc_inconsistency_old()
     old = self.batch_q_old(self.qold)
     current = self.batch_q(self.q)
@@ -1246,7 +1354,7 @@ class ADMM(ADMM_data):
 
     
     
-    gamma_scaled = self.gamma * gamma_scale
+    gamma_scaled = gamma_eff * gamma_scale
     if gamma_scale > 1.0:
       # A relaxed stall test must still require some progress.
       gamma_scaled = min(gamma_scaled, 0.95)
@@ -1270,7 +1378,7 @@ class ADMM(ADMM_data):
     w_cap = float(getattr(self, "penalty_w_cap", np.inf))
     for i in range(len(self.w)):
       beta_exponent = np.multiply(increase_w[i], beta_scale)
-      self.w[i] = copy.deepcopy(np.multiply(self.w[i], self.beta**beta_exponent))
+      self.w[i] = copy.deepcopy(np.multiply(self.w[i], beta_eff**beta_exponent))
       if np.isfinite(w_cap):
         self.w[i] = np.minimum(self.w[i], w_cap)
     # State for the bidirectional spike response at the next outer iteration.

@@ -74,6 +74,10 @@ _AI_OPTION_KEYS = (
   "rollback_max",
   "rollback_gap",
   "rollback_trigger",
+  "rollback_rule",
+  "rollback_f_tol",
+  "confirm_prob",
+  "confirm_rise",
   "w_init",
   "w_init_f_hat",
   "w_init_alpha",
@@ -88,6 +92,19 @@ _AI_OPTION_KEYS = (
   "budget_neutral",
   "budget_floor",
   "budget_min_iter",
+  "ai_q_ref",
+  "budget_switch_q",
+  "budget_switch_scale",
+  "penalty_control",
+  "pc_beta_min",
+  "pc_beta_max",
+  "pc_gamma_min",
+  "pc_gamma_max",
+  "pc_window",
+  "pc_spike_rise",
+  "pc_spike_rule",
+  "pc_system_functions",
+  "write_inner_logs",
 )
 @dataclass
 class optimizationData:
@@ -279,7 +296,10 @@ class problemSetup:
         "set": vsets[i],
         "cond_on": cond_on}
         self.Qscaling.append(.1/scaling[i] if .1/scaling[i] != np.inf and .1/scaling[i] != np.nan else 1.)
-    
+    # Coord ``scaling: range``: q = (x1 - x2) / (ub - lb), the scaling of the in-code examples (tests/test_basic.py).
+    with np.errstate(divide="ignore"):
+      self.Qscaling_range = [float(1. / s) if np.isfinite(1. / s) else 1. for s in scaling]
+
     for i in range(len(names)):
       self.V.append(variableData(**v[f"var{i+1}"]))
     
@@ -423,12 +443,14 @@ class problemSetup:
         responses=self.getVariables(MD[i]["responses"])))
 
   def _coord_scaling(self, value: Any) -> Any:
-    """Inconsistency scaling of a coordinator: a float, ``"reference"`` (1/|baseline| per variable) or, by default,
-    0.1/(ub - lb) per variable."""
+    """Inconsistency scaling of a coordinator: a float, ``"reference"`` (1/|baseline| per variable), ``"range"``
+    (1/(ub - lb) per variable) or, by default, 0.1/(ub - lb) per variable."""
     if isinstance(value, float):
       return value
     if isinstance(value, str) and value.strip().lower() == "reference":
       return copy.deepcopy(self.Qscaling_reference)
+    if isinstance(value, str) and value.strip().lower() == "range":
+      return copy.deepcopy(self.Qscaling_range)
     return copy.deepcopy(self.Qscaling)
 
   def COORDSetup(self):

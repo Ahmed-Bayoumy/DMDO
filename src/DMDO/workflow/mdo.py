@@ -434,6 +434,9 @@ class MDO(MDO_data):
     else:
       self.log.log_msg(msg=f"Resuming MDO coordination at iteration #{self.iter} ... ", msg_type=MSG_TYPE.INFO.value)
       file = self.file
+      # A fresh process has no module-level records yet: restore them from the checkpointed run.
+      eps_fio = copy.deepcopy(self.eps_fio) if self.eps_fio is not None else []
+      eps_qio = copy.deepcopy(self.eps_qio) if self.eps_qio is not None else []
 
     self.fmin = np.inf
     if mode is None:

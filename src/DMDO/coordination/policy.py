@@ -121,6 +121,10 @@ class SpikeAdaptationPolicy(CoordinationPolicy):
       # depends only on (placebo_seed, iteration), so repeated calls within an iteration agree.
       u = np.random.default_rng([int(getattr(coord, "placebo_seed", 0)), int(iteration)]).random()
       is_expected_spike = bool(u < float(getattr(coord, "placebo_rate", 0.0)))
+    elif str(getattr(coord, "adapt_trigger", "forecast")) == "confirmed":
+      # Act on a spike the detector confirms: p_spike >= confirm_prob while q_max rose by more than confirm_rise
+      # decades at this iteration (the trigger that passed validation; see BM/trigger_eval.py).
+      is_expected_spike = self.confirmed_spike(coord, iteration) and non_improvement_gate
     elif str(getattr(coord, "adapt_trigger", "forecast")) == "threshold":
       # Act on a confirmed spike (q_max rose by >= trigger_rise decades) rather than on the one-step forecast,
       # which validation showed to be late and noisy.
@@ -235,6 +239,29 @@ class SpikeAdaptationPolicy(CoordinationPolicy):
     if q_prev < 2.0 * tol:
       return False
     return bool(np.log10(q_now) - hist[-1] >= float(getattr(coord, "trigger_rise", 0.3)))
+
+  @staticmethod
+  def confirmed_spike(coord, iteration: int) -> bool:
+    """p_spike >= confirm_prob (default 0.5) and log10 q_max rose by more than confirm_rise (default 0.15) since the
+    previous outer iteration, from above twice the tolerance.
+
+    The previous q_max is recorded here per iteration (``_confirm_q``), not read from ``_qlog_hist``: with two
+    multiplier updates per outer iteration that history already holds the current value when this is evaluated.
+    """
+    if coord.q is None or not np.size(coord.q):
+      return False
+    q_now = max(float(coord.max_inconsistency()), 1e-300)
+    record = getattr(coord, "_confirm_q", None)
+    if record is None:
+      record = coord._confirm_q = {}
+    record[int(iteration)] = q_now
+    q_prev = record.get(int(iteration) - 1)
+    for k in [k for k in record if k < int(iteration) - 1]:
+      del record[k]
+    if q_prev is None or q_prev < 2.0 * float(getattr(coord, "_tol_ref", 0.0)):
+      return False
+    rose = np.log10(q_now) - np.log10(max(q_prev, 1e-300)) > float(getattr(coord, "confirm_rise", 0.15))
+    return bool(rose and float(getattr(coord, "spike_prob", 0.0)) >= float(getattr(coord, "confirm_prob", 0.5)))
 
   @staticmethod
   def harm_gate(coord) -> bool:

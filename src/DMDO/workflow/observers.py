@@ -92,6 +92,27 @@ class CoordinationHistoryRecorder(RunObserver):
   def hmin_columns(run) -> List[str]:
     return [f'{f"hmin_{sp.index}".rjust(30)}' for sp in run.subProblems]
 
+  @staticmethod
+  def neval_columns(run) -> List[str]:
+    """Cumulative number of evaluations (calls of SubProblem.evaluate, each an analysis run) per subproblem."""
+    return [f'{f"nevals_{sp.index}".rjust(30)}' for sp in run.subProblems]
+
+  @staticmethod
+  def master_var_columns(coord) -> List[str]:
+    """One column per master variable, ``<name>_<sp>``. Entries of a vector variable share that label, so they are
+    numbered (``t[0]_4`` ... ``t[8]_4``); otherwise the row dict keeps only the last entry for every one of them."""
+    labels = [f"{x.name}_{x.sp_index}" for x in coord.master_vars]
+    counts = {lab: labels.count(lab) for lab in labels}
+    seen: dict = {}
+    out = []
+    for x, lab in zip(coord.master_vars, labels):
+      if counts[lab] > 1:
+        n = seen.get(lab, 0)
+        seen[lab] = n + 1
+        lab = f"{x.name}[{n}]_{x.sp_index}"
+      out.append(lab.rjust(30))
+    return out
+
   def columns(self, run) -> List[str]:
     coord = run.Coordinator
     hmin_cols = self.hmin_columns(run)
@@ -123,7 +144,8 @@ class CoordinationHistoryRecorder(RunObserver):
               f'{"Coupling_with_qmax".rjust(30)}'] + \
         adaptive_cols + \
         hmin_cols + \
-        [f'{f"{x.name}_{x.sp_index}".rjust(30)}' for x in coord.master_vars]
+        self.neval_columns(run) + \
+        self.master_var_columns(coord)
 
     return [f'{"Time"}', f'{"Iteration #".rjust(30)}',
             f'{"Max. inconsistency".rjust(30)}',
@@ -135,7 +157,8 @@ class CoordinationHistoryRecorder(RunObserver):
             f'{"max(w)".rjust(30)}',
             f'{"Coupling_with_qmax".rjust(30)}'] + \
       hmin_cols + \
-      [f'{f"{x.name}_{x.sp_index}".rjust(30)}' for x in coord.master_vars]
+      self.neval_columns(run) + \
+      self.master_var_columns(coord)
 
   # ------------------------------------------------------------------------------------------------ file output
   def write_header(self, run, file: Optional[str] = None) -> None:
@@ -184,6 +207,8 @@ class CoordinationHistoryRecorder(RunObserver):
 
     for sp, hmin_col in zip(run.subProblems, hmin_cols):
       row[hmin_col] = str(run.hmin_dict.get(sp.index, [0.])).rjust(30)
+    for sp, neval_col in zip(run.subProblems, self.neval_columns(run)):
+      row[neval_col] = str(int(getattr(sp, "eval_ID", 0))).rjust(30)
     lr = len(row)
     for cv, v in enumerate(coord.master_vars):
       row[keys[lr+cv]] = str(v.value).rjust(30)
@@ -196,6 +221,23 @@ class CoordinationHistoryRecorder(RunObserver):
 
   def on_iteration_end(self, run, record: IterationRecord) -> None:
     self.append_row(run, self.build_row(run, record))
+    self.append_penalty_control(run, record.iteration)
+
+  @staticmethod
+  def append_penalty_control(run, iteration: int) -> None:
+    """Side file penalty_control.csv next to the history (only when the penalty controller is on)."""
+    coord = run.Coordinator
+    state = getattr(coord, "_pc_state", None)
+    if not getattr(coord, "penalty_control", False) or not state or not getattr(run, "Ol_file", None):
+      return
+    file = os.path.join(os.path.dirname(os.path.abspath(run.Ol_file)), "penalty_control.csv")
+    new = not os.path.exists(file) or iteration == 0
+    with open(file, mode='w' if new else 'a', newline="") as fh:
+      writer = csv.writer(fh)
+      if new:
+        writer.writerow(["iter", "mode", "beta", "gamma", "rise", "trend", "sat", "max_w"])
+      writer.writerow([iteration, state["mode"], f'{state["beta"]:.6f}', f'{state["gamma"]:.6f}', f'{state["rise"]:.4f}',
+                       f'{state["trend"]:.5f}', f'{state["sat"]:.3f}', f'{float(np.max(coord.w)):.6e}'])
 
   def on_resume(self, run, iteration: int) -> None:
     self.truncate_from(run, iteration)

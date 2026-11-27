@@ -162,6 +162,38 @@ def summarize(session):
   return chk
 
 
+def SBJ_bm_run(yaml_path: str, working_dir: str):
+  """Entry point of the BM harness (BM/bm_parallel.py, problems sbj_a..sbj_d): one run, then an MDA check.
+
+  The coordination history is copied to ``working_dir`` (where the harness reads it), and the MDA-verified design
+  (weight, range, max constraint) is written to ``mda.json``.
+  """
+  session = Session.from_yaml(yaml_path, working_dir=working_dir, blackboxes=BLACKBOXES)
+  result = session.run()
+  write_mda(session, result, working_dir)
+  return result
+
+
+def write_mda(session, result, working_dir: str) -> None:
+  """Copy the coordination history to ``working_dir`` and write the MDA-verified design to ``mda.json``."""
+  import json
+  import shutil
+  hist = os.path.join(session.mdo.post_dir, "Coordination_history.out")
+  if os.path.exists(hist):
+    shutil.copy(hist, os.path.join(working_dir, "Coordination_history.out"))
+  mv = session.mdo.Coordinator.master_vars
+  def val(name, sp=None):
+    return [v.value for v in mv if v.name == name and (sp is None or v.sp_index == sp)]
+  struc = [v.sp_index for v in mv if v.name == "lambda"][0]
+  z = [val(n, struc)[0] for n in ("tc", "ARw", "LAMBDAw", "Sref", "Sht", "ARht")]
+  chk = mda_check(z, val("T")[0], val("LAMBDAht")[0], val("Lw")[0], val("Lht")[0], val("t"), val("ts"),
+                  val("lambda")[0])
+  out = {"stop_reason": str(result.stop_reason), "iterations": int(result.iterations),
+         **{f"mda_{k}": float(v) for k, v in chk.items()}}
+  with open(os.path.join(working_dir, "mda.json"), "w") as fh:
+    json.dump(out, fh, indent=1)
+
+
 if __name__ == "__main__":
   # python run_SBJ.py [a|b|c|d] [working_dir]: formulation of Fig. 6 (default b).
   args = sys.argv[1:]

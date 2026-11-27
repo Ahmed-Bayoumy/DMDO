@@ -93,10 +93,30 @@ def test_epistemic_fraction_starts_high_and_decays():
     assert frac[-5:].mean() < frac[:3].mean()
 
 
+def test_detector_is_one_sided():
+    """A spike is a rise of q_max: no p_spike or alarm where q_max fell, while the rise itself is still flagged."""
+    n = 40
+    q = 1e-1 * np.exp(-0.05 * np.arange(n))
+    q[20] *= 8.0  # rise at 20, recovery (a sharp drop) at 21
+    q[30:] /= 30.0  # sharp drop at 30: progress, not a spike
+    f = 10.0 - 0.05 * np.arange(n)
+    one = HybridAnomalyDetector(seed=1)
+    two = HybridAnomalyDetector(seed=1, one_sided=False)
+    for qk, fk in zip(q, f):
+        one.update(obj=fk, inc=qk)
+        two.update(obj=fk, inc=qk)
+    fell = np.r_[False, q[1:] <= q[:-1]]
+    assert np.all(np.asarray(one.state["prob"])[fell] == 0.0)
+    assert np.all(np.asarray(one.state["alarm"])[fell] == 0)
+    assert one.state["prob"][20] > 0.5
+    # The two-sided detector does respond to the drops; the option reproduces it.
+    assert max(two.state["prob"][21], two.state["prob"][30]) > 0.0
+
+
 def test_ablation_options_run():
     q, f = _stream()
     for opts in ({"backbone": "identity"}, {"ensemble_forgetting": [0.97]}, {"use_sp_features": False},
-                 {"use_maturity": False}, {"use_geometric_alarm": False}):
+                 {"use_maturity": False}, {"use_geometric_alarm": False}, {"one_sided": False}):
         det = HybridAnomalyDetector(seed=1, **opts)
         for qk, fk in zip(q, f):
             det.update(obj=fk, inc=qk)
